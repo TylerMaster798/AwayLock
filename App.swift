@@ -102,16 +102,18 @@ final class App: NSObject, NSApplicationDelegate {
     var choices = [NSMenuItem]()
     var camera: Camera?
     var state = Presence()
+    var rest = CameraRest()
+    var inputTimer: Timer?
     var blocks = Set<String>()
     var paused = UserDefaults.standard.bool(forKey:"paused")
     var timer: Timer?
     var revision = 0
     var epoch = 0
     let vision = DispatchQueue(label:"vision",qos:.utility)
-    func show(_ s:String) {
+    func show(_ s:String, resting: Bool = false) {
         status.title = s
         item.button?.toolTip = "离席锁屏 · " + s
-        item.button?.image = NSImage(systemSymbolName: paused ? "pause.circle" : camera == nil ? "lock.trianglebadge.exclamationmark" : "person.badge.clock",accessibilityDescription:"离席锁屏") ?? NSImage(systemSymbolName:"lock",accessibilityDescription:"离席锁屏")
+        item.button?.image = NSImage(systemSymbolName: paused ? "pause.circle" : resting ? "video.slash" : camera == nil ? "lock.trianglebadge.exclamationmark" : "person.badge.clock",accessibilityDescription:"离席锁屏") ?? NSImage(systemSymbolName:"lock",accessibilityDescription:"离席锁屏")
         toggleItem.title = paused ? "恢复检测" : "暂停检测"
     }
     func add(_ title:String,_ action:Selector) -> NSMenuItem {
@@ -124,6 +126,10 @@ final class App: NSObject, NSApplicationDelegate {
         menu.addItem(status)
         menu.addItem(withTitle:"连续无人超过 5 秒锁屏",action:nil,keyEquivalent:"")
         toggleItem = add("",#selector(toggle))
+        UserDefaults.standard.register(defaults:["cameraRest":true])
+        rest.enabled = UserDefaults.standard.bool(forKey:"cameraRest")
+        let energy = add("省电模式 · 空闲 30 秒后开启摄像头", #selector(toggleRest(_:)))
+        energy.state = rest.enabled ? .on : .off
         _ = add("重新连接摄像头",#selector(refresh))
         _ = add("打开相机权限设置…",#selector(settings))
         menu.addItem(.separator())
@@ -149,7 +155,14 @@ final class App: NSObject, NSApplicationDelegate {
     }
     func watch(_ c:NotificationCenter,_ a:Notification.Name,_ b:Notification.Name,_ k:String) {
         _ = c.addObserver(forName:a,object:nil,queue:.main) { _ in self.blocks.insert(k); self.refresh() }
-        _ = c.addObserver(forName:b,object:nil,queue:.main) { _ in self.blocks.remove(k); self.refresh() }
+        _ = c.addObserver(forName:b,object:nil,queue:.main) { _ in
+            self.blocks.remove(k)
+            if k == "locked" {
+                self.rest.returned(at:now())
+                self.state.rearm()
+            }
+            self.refresh()
+        }
     }
     @objc func quit() { NSApp.terminate(nil) }
     @objc func settings() { NSWorkspace.shared.open(URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_Camera")!) }
@@ -175,7 +188,29 @@ final class App: NSObject, NSApplicationDelegate {
         } catch { show("登录项设置失败"); NSLog("%@",error.localizedDescription) }
         loginMark()
     }
+    @objc func toggleRest(_ sender: NSMenuItem) {
+        rest.enabled.toggle()
+        UserDefaults.standard.set(rest.enabled, forKey:"cameraRest")
+        sender.state = rest.enabled ? .on : .off
+        refresh()
+    }
+
+    func restRemaining() -> Double {
+        guard rest.enabled else { return 0 }
+        let idle = CGEventSource.secondsSinceLastEventType(.hidSystemState,
+            eventType:CGEventType(rawValue:UInt32.max)!)
+        return rest.remaining(at:now(), idle:idle)
+    }
+
+    func stopForInput() -> Bool {
+        guard restRemaining() > 0 else { return false }
+        refresh()
+        return true
+    }
+
     @objc func refresh() {
+        inputTimer?.invalidate()
+        inputTimer = nil
         epoch += 1; timer?.invalidate(); state.reset(); camera?.stop(); camera = nil
         guard !paused else { show("已暂停"); return }
         guard blocks.isEmpty && unlocked() else { show("等待屏幕或会话恢复"); later(2) { self.refresh() }; return }
@@ -186,11 +221,24 @@ final class App: NSObject, NSApplicationDelegate {
             AVCaptureDevice.requestAccess(for:.video) { _ in DispatchQueue.main.async { self.refresh() } }; return
         default: show("未获相机权限 · 请授权后重新连接"); return
         }
+        let wait = restRemaining()
+        if wait > 0 {
+            show("省电中 · 摄像头已关闭，空闲 30 秒后检测", resting:true)
+            later(wait) { self.refresh() }
+            return
+        }
+        if rest.enabled {
+            let monitor = Timer(timeInterval:0.5, repeats:true) { [weak self] _ in
+                _ = self?.stopForInput()
+            }
+            inputTimer = monitor
+            RunLoop.main.add(monitor, forMode:.common)
+        }
         let c = Camera(); camera = c; revision = 0
         show("正在连接摄像头…")
         c.start { ok in
             guard self.camera === c else { return }
-            guard ok else { self.camera = nil; self.show("摄像头不可用 · 请重新连接"); return }
+            guard ok else { self.inputTimer?.invalidate(); self.camera = nil; self.show("摄像头不可用 · 请重新连接"); return }
             self.schedule(0.4)
         }
     }
@@ -202,7 +250,7 @@ final class App: NSObject, NSApplicationDelegate {
     func schedule(_ t:Double) { later(t) { self.tick() } }
     func unknown() { state.reset(); show("无有效画面 · 暂停计时"); schedule(0.5) }
     func tick() {
-        guard let c = camera else { return }
+        guard let c = camera, !stopForInput() else { return }
         guard unlocked(), c.valid else { refreshWithDelay(); return }
         let (frame,r) = c.take()
         if revision != r { state.reset(); revision = r }
@@ -213,7 +261,7 @@ final class App: NSObject, NSApplicationDelegate {
         vision.async {
             let result = Camera.detect(frame)
             DispatchQueue.main.async { [self] in
-                guard epoch == generation else { return }
+                guard epoch == generation, !stopForInput() else { return }
                 guard c.valid, unlocked() else { refreshWithDelay(); return }
                 c.mutex.lock(); let intact = c.revision == r; c.mutex.unlock()
                 guard intact, now()-time < 0.5, result != .unknown else { unknown(); return }
@@ -227,6 +275,7 @@ final class App: NSObject, NSApplicationDelegate {
         }
     }
     func refreshWithDelay() {
+        inputTimer?.invalidate()
         state.reset(); camera?.stop(); camera = nil; show("检测中断 · 等待恢复")
         later(2) { self.refresh() }
     }
